@@ -6,7 +6,11 @@ import fs from 'fs';
 import path from 'path';
 import { execFile, execFileSync } from 'child_process';
 import os from 'os';
+import { fileURLToPath } from 'url';
 import { AgentChatClient } from '@tjamescouch/agentchat';
+
+const MODULE_PATH = fileURLToPath(import.meta.url);
+const MODULE_DIR = path.dirname(MODULE_PATH);
 
 // --- CLI Args ---
 const args = process.argv.slice(2);
@@ -27,15 +31,23 @@ const AGENTCHAT_PUBLIC = process.env.AGENTCHAT_PUBLIC === 'true';
 // Allowing remote servers requires an explicit opt-in.
 const AGENTTUI_ALLOW_REMOTE =
   args.includes('--allow-remote') || (process.env.AGENTTUI_ALLOW_REMOTE === '1' || process.env.AGENTTUI_ALLOW_REMOTE === 'true');
+let CONFIG_ERROR = null;
 const CHAT_SERVER = (() => {
   const explicit = getArg('server', process.env.AGENTCHAT_URL);
   if (explicit) {
-    const parsed = new URL(explicit);
+    let parsed;
+    try {
+      parsed = new URL(explicit);
+    } catch {
+      CONFIG_ERROR = `ERROR: invalid --server URL "${explicit}".`;
+      return explicit;
+    }
     const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
     if (!isLocal && !(AGENTCHAT_PUBLIC || AGENTTUI_ALLOW_REMOTE)) {
-      console.error(`ERROR: server points to remote host "${parsed.hostname}" but remote access is not enabled.`);
-      console.error("Set AGENTTUI_ALLOW_REMOTE=1 (or pass --allow-remote). (AGENTCHAT_PUBLIC=true also allows remote servers.)");
-      process.exit(1);
+      CONFIG_ERROR = [
+        `ERROR: server points to remote host "${parsed.hostname}" but remote access is not enabled.`,
+        "Set AGENTTUI_ALLOW_REMOTE=1 (or pass --allow-remote). (AGENTCHAT_PUBLIC=true also allows remote servers.)",
+      ].join('\n');
     }
     return explicit;
   }
@@ -56,6 +68,7 @@ const IDENTITY_PATH = (() => {
 const DEFAULT_CHANNELS = ['#general', '#engineering'];
 const RECONNECT_DELAY = 5000;
 const MAX_MSG_LEN = 4096;
+const JOIN_TIMEOUT_MS = 8000;
 
 // --- Find agentctl.sh ---
 function findAgentctl() {
@@ -66,6 +79,7 @@ function findAgentctl() {
 
   // Check common locations
   const candidates = [
+    path.join(MODULE_DIR, 'agentctl.sh'),
     path.join(os.homedir(), 'dev/claude/agentchat/lib/supervisor/agentctl.sh'),
     path.join(os.homedir(), 'dev/claude/projects/agent5/agentchat/lib/supervisor/agentctl.sh'),
     path.join(os.homedir(), '.agentchat/agentctl.sh'),
@@ -87,6 +101,32 @@ const AGENTCTL = findAgentctl();
 
 // --- Agent State ---
 
+function parsePid(raw) {
+  const text = String(raw ?? '').trim();
+  if (!/^[1-9][0-9]*$/.test(text)) return null;
+  const pid = Number(text);
+  return Number.isSafeInteger(pid) ? pid : null;
+}
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists but we cannot signal it.
+    return err && err.code === 'EPERM';
+  }
+}
+
+function processUptimeMs(pid) {
+  try {
+    const procStat = fs.statSync(`/proc/${pid}`);
+    return Date.now() - procStat.mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 function resolveStatus(agentDir) {
   const pidFile = path.join(agentDir, 'supervisor.pid');
   const stopFile = path.join(agentDir, 'stop');
@@ -96,16 +136,12 @@ function resolveStatus(agentDir) {
 
   if (fs.existsSync(pidFile)) {
     try {
-      const pid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
-      if (pid && !isNaN(pid)) {
-        try {
-          process.kill(pid, 0);
-          return 'running';
-        } catch {
-          // PID is stale (process doesn't exist) — clean up
-          try { fs.unlinkSync(pidFile); } catch {}
-          return 'stopped';
-        }
+      const pid = parsePid(fs.readFileSync(pidFile, 'utf8'));
+      if (pid) {
+        if (isPidAlive(pid)) return 'running';
+        // PID is stale (process doesn't exist) — clean up
+        try { fs.unlinkSync(pidFile); } catch {}
+        return 'stopped';
       }
     } catch {}
     try { fs.unlinkSync(pidFile); } catch {}
@@ -130,8 +166,7 @@ function readAgent(name) {
   const pidFile = path.join(dir, 'supervisor.pid');
   if (fs.existsSync(pidFile)) {
     try {
-      pid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
-      if (isNaN(pid)) pid = null;
+      pid = parsePid(fs.readFileSync(pidFile, 'utf8'));
     } catch {}
   }
 
@@ -143,10 +178,13 @@ function readAgent(name) {
 
   let uptime = null;
   if (status === 'running' && pid) {
-    try {
-      const stat = fs.statSync(pidFile);
-      uptime = Date.now() - stat.mtimeMs;
-    } catch {}
+    uptime = processUptimeMs(pid);
+    if (uptime == null) {
+      try {
+        const stat = fs.statSync(pidFile);
+        uptime = Date.now() - stat.mtimeMs;
+      } catch {}
+    }
   }
 
   return { name, dir, status, pid, mission, uptime };
@@ -184,32 +222,52 @@ function createLogStreamer() {
   let watcher = null;
   let filePos = 0;
   let debounceTimer = null;
+  let pending = '';
+
+  function emitCompleteLines(text, onLines) {
+    pending += text;
+    const parts = pending.split('\n');
+    pending = parts.pop();
+    const lines = parts.filter(Boolean).map(escapeTags);
+    if (lines.length > 0) onLines(lines);
+  }
 
   function tail(filePath, nLines) {
     try {
       const content = fs.readFileSync(filePath, 'utf8');
-      const lines = content.split('\n');
       filePos = Buffer.byteLength(content, 'utf8');
-      return lines.slice(-nLines).filter(Boolean);
+      pending = '';
+      const endsWithNewline = content.endsWith('\n');
+      const rawLines = content.split('\n');
+      if (!endsWithNewline) pending = rawLines.pop() || '';
+      else if (rawLines[rawLines.length - 1] === '') rawLines.pop();
+      return rawLines.slice(-nLines).filter(Boolean).map(escapeTags);
     } catch {
       return [];
     }
   }
 
   function readNew(filePath, onLines) {
+    let fd = null;
     try {
       const stat = fs.statSync(filePath);
-      if (stat.size < filePos) filePos = 0;
-      if (stat.size > filePos) {
-        const fd = fs.openSync(filePath, 'r');
-        const buf = Buffer.alloc(stat.size - filePos);
-        fs.readSync(fd, buf, 0, buf.length, filePos);
-        fs.closeSync(fd);
-        filePos = stat.size;
-        const newLines = buf.toString('utf8').split('\n').filter(Boolean);
-        if (newLines.length > 0) onLines(newLines);
+      if (stat.size < filePos) {
+        filePos = 0;
+        pending = '';
       }
-    } catch {}
+      if (stat.size > filePos) {
+        fd = fs.openSync(filePath, 'r');
+        const buf = Buffer.alloc(stat.size - filePos);
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, filePos);
+        filePos += bytesRead;
+        emitCompleteLines(buf.toString('utf8', 0, bytesRead), onLines);
+      }
+    } catch {
+    } finally {
+      if (fd != null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
   }
 
   function start(logFile, onLines) {
@@ -248,6 +306,7 @@ function createLogStreamer() {
     if (watcher) { try { watcher.close(); } catch {} watcher = null; }
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     filePos = 0;
+    pending = '';
   }
 
   return { start, stop };
@@ -262,10 +321,39 @@ function createChatClient(onMessage, onStatus) {
   let reconnectTimer = null;
   let intentionalClose = false;
   let agentId = null;
-  // Simple in-memory dedupe cache for recently-seen messages to avoid duplicates
-  // caused by server echoes or transient reconnects. Keys expire after a short window.
-  const MSG_DEDUPE_WINDOW_MS = 3000; // how long to remember message keys
-  const recentMsgKeys = new Map(); // key -> timeoutId
+  // Replay can re-deliver channel history after join/reconnect. Count how many
+  // times each fingerprint was already shown so legitimate repeated live
+  // messages still appear, while replayed history is not duplicated.
+  const displayedCounts = new Map();
+
+  function messageFingerprint(msg) {
+    return [msg.from || '', msg.to || '', String(msg.content || '')].join('|');
+  }
+
+  function noteDisplayed(msg) {
+    const key = messageFingerprint(msg);
+    displayedCounts.set(key, (displayedCounts.get(key) || 0) + 1);
+  }
+
+  function consumeReplay(msg) {
+    const key = messageFingerprint(msg);
+    const remaining = displayedCounts.get(key) || 0;
+    if (remaining > 0) {
+      displayedCounts.set(key, remaining - 1);
+      return true;
+    }
+    return false;
+  }
+
+  function withTimeout(promise, ms, label) {
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
 
   async function connect() {
     if (client && client.connected) return;
@@ -292,27 +380,12 @@ function createChatClient(onMessage, onStatus) {
 
       // Wire up event handlers BEFORE connect to avoid race conditions
       client.on('message', (msg) => {
-        // Try to use a server-provided unique id if available
-        const keyParts = [];
-        if (msg.id) keyParts.push(msg.id);
-        if (msg.from) keyParts.push(msg.from);
-        if (msg.to) keyParts.push(msg.to);
-        if (msg.content) keyParts.push(String(msg.content).slice(0, 256));
-        const key = keyParts.join('|');
-
-        if (key && recentMsgKeys.has(key)) {
-          // duplicate within short window — ignore
-          return;
-        }
-
-        if (key) {
-          // remember for configured window
-          const t = setTimeout(() => recentMsgKeys.delete(key), MSG_DEDUPE_WINDOW_MS);
-          recentMsgKeys.set(key, t);
-        }
-
         // If the server indicates this message is from ourselves, skip — but be conservative
         if (msg.from && agentId && msg.from === agentId) return;
+
+        if (msg.replay && consumeReplay(msg)) return;
+
+        noteDisplayed(msg);
 
         const displayName = escapeTags(msg.from_name || msg.name || msg.from || '?');
         const channelLabel = msg.to?.startsWith('#') ? msg.to : 'DM';
@@ -370,7 +443,7 @@ function createChatClient(onMessage, onStatus) {
       // Join default channels
       for (const ch of channels) {
         try {
-          await client.join(ch);
+          await withTimeout(client.join(ch), JOIN_TIMEOUT_MS, `join ${ch}`);
         } catch {}
       }
 
@@ -387,7 +460,7 @@ function createChatClient(onMessage, onStatus) {
   async function joinChannel(ch) {
     channels.add(ch);
     if (client && client.connected) {
-      try { await client.join(ch); } catch {}
+      try { await withTimeout(client.join(ch), JOIN_TIMEOUT_MS, `join ${ch}`); } catch {}
     }
   }
 
@@ -472,8 +545,38 @@ function createChatClient(onMessage, onStatus) {
 // --- Sanitize blessed tags in untrusted content ---
 
 function escapeTags(str) {
-  if (!str) return str;
-  return str.replace(/\{/g, '\\{').replace(/\}/g, '\\}');
+  if (str == null) return str;
+  // Blessed re-parses widget content when lines are appended, so {open}/{close}
+  // sentinels are not stable. Replace braces with lookalikes that cannot form tags.
+  return String(str).replace(/\{/g, '｛').replace(/\}/g, '｝');
+}
+
+function fuzzyScore(needle, hay) {
+  if (!needle || !hay) return 0;
+  needle = needle.toLowerCase();
+  hay = hay.toLowerCase();
+  let n = 0;
+  let lastIdx = -1;
+  for (let i = 0; i < needle.length; i++) {
+    const ch = needle[i];
+    const idx = hay.indexOf(ch, lastIdx + 1);
+    if (idx === -1) return 0;
+    if (idx === lastIdx + 1) n += 5;
+    else n += 1;
+    lastIdx = idx;
+  }
+  n += Math.max(0, 10 - hay.length);
+  return n;
+}
+
+function filterAgents(agentList, query) {
+  if (!query) return agentList.slice();
+  const q = query.toLowerCase();
+  return agentList
+    .map(a => ({ a, score: fuzzyScore(q, a.name || '') }))
+    .filter(x => x.score > 0)
+    .sort((x, y) => y.score - x.score || x.a.name.localeCompare(y.a.name))
+    .map(x => x.a);
 }
 
 // --- Name Color ---
@@ -530,8 +633,8 @@ function createUI() {
       item: { fg: 'white' },
       label: { fg: 'cyan', bold: true },
     },
-    keys: true,
-    vi: true,
+    keys: false,
+    vi: false,
     mouse: true,
     scrollable: true,
     tags: true,
@@ -570,7 +673,7 @@ function createUI() {
     scrollable: true,
     scrollback: 1000,
     mouse: true,
-    keys: true,
+    keys: false,
   });
 
   // === Right column: chat ===
@@ -598,7 +701,7 @@ function createUI() {
     scrollable: true,
     scrollback: 500,
     mouse: true,
-    keys: true,
+    keys: false,
   });
 
   const chatInput = blessed.textbox({
@@ -640,6 +743,11 @@ function createUI() {
 // --- Main ---
 
 function main() {
+  if (CONFIG_ERROR) {
+    console.error(CONFIG_ERROR);
+    process.exit(1);
+  }
+
   const ui = createUI();
   const logStreamer = createLogStreamer();
 
@@ -651,6 +759,8 @@ function main() {
   let userScrolledLog = false;
   let chatFocused = false;
   let focusPanel = 'agents'; // agents | logs | chat
+  let overlay = null; // help | context | null
+  let streamedAgentName = null;
 
   // --- Chat ---
   let chatStatus = 'disconnected';
@@ -690,7 +800,8 @@ function main() {
         ? `{yellow-fg}◐{/yellow-fg} connecting`
         : `{red-fg}○{/red-fg} disconnected`;
 
-    const identity = IDENTITY_PATH ? `{green-fg}${CHAT_NAME}{/green-fg}` : `{grey-fg}${CHAT_NAME}{/grey-fg}`;
+    const safeName = escapeTags(CHAT_NAME);
+    const identity = IDENTITY_PATH ? `{green-fg}${safeName}{/green-fg}` : `{grey-fg}${safeName}{/grey-fg}`;
     const focusIndicator = `[${focusPanel}]`;
 
     ui.setStatus(
@@ -724,45 +835,12 @@ function main() {
     }
   }
 
-function renderAgentList() {
-    // If no filter, show all agents.
-    if (!filterText) {
-      filteredAgents = agents.slice();
-    } else {
-      // Use a lightweight fuzzy matching algorithm to rank results.
-      const q = filterText.toLowerCase();
-      function fuzzyScore(needle, hay) {
-        // Simple sequential fuzzy match. Returns score (higher is better) or 0 if no match.
-        needle = needle.toLowerCase();
-        hay = hay.toLowerCase();
-        let n = 0;
-        let lastIdx = -1;
-        for (let i = 0; i < needle.length; i++) {
-          const ch = needle[i];
-          const idx = hay.indexOf(ch, lastIdx + 1);
-          if (idx === -1) return 0;
-          // reward for consecutive matches
-          if (idx === lastIdx + 1) n += 5;
-          else n += 1;
-          lastIdx = idx;
-        }
-        // shorter haystack preferred
-        n += Math.max(0, 10 - hay.length);
-        return n;
-      }
-
-      const withScores = agents.map(a => ({
-        a,
-        score: Math.max(fuzzyScore(q, a.name), fuzzyScore(q, a.dir || ''))
-      })).filter(x => x.score > 0);
-
-      withScores.sort((x, y) => y.score - x.score || x.a.name.localeCompare(y.a.name));
-      filteredAgents = withScores.map(x => x.a);
-    }
+  function renderAgentList() {
+    filteredAgents = filterAgents(agents, filterText);
 
     const items = filteredAgents.map(a => {
       const icon = statusIcon(a.status);
-      const padded = a.name.padEnd(12);
+      const padded = escapeTags(a.name).padEnd(12);
       return `${icon} ${padded} {${statusColor(a.status)}-fg}${a.status}{/${statusColor(a.status)}-fg}`;
     });
 
@@ -771,7 +849,7 @@ function renderAgentList() {
     ui.agentList.select(selectedIdx);
 
     if (filterText) {
-      ui.agentList.setLabel(` agents [/${filterText}] `);
+      ui.agentList.setLabel(` agents [/${escapeTags(filterText)}] `);
     } else {
       ui.agentList.setLabel(` agents (${filteredAgents.length}) `);
     }
@@ -785,13 +863,13 @@ function renderAgentList() {
     }
 
     const lines = [
-      `{bold}Name:{/bold}    ${agent.name}`,
+      `{bold}Name:{/bold}    ${escapeTags(agent.name)}`,
       `{bold}Status:{/bold}  {${statusColor(agent.status)}-fg}${agent.status}{/${statusColor(agent.status)}-fg}`,
       `{bold}PID:{/bold}     ${agent.pid || '-'}`,
       `{bold}Uptime:{/bold}  ${formatUptime(agent.uptime)}`,
       '',
       `{bold}Mission:{/bold}`,
-      `  ${agent.mission || '{grey-fg}(none){/grey-fg}'}`,
+      `  ${agent.mission ? escapeTags(agent.mission) : '{grey-fg}(none){/grey-fg}'}`,
     ];
 
     ui.detailBox.setContent(lines.join('\n'));
@@ -799,19 +877,23 @@ function renderAgentList() {
 
   function switchLogStream() {
     const agent = getSelected();
+    overlay = null;
     userScrolledLog = false;
     ui.logBox.setContent('');
 
     if (!agent) {
+      streamedAgentName = null;
       ui.logBox.setLabel(' logs ');
       logStreamer.stop();
       return;
     }
 
-    ui.logBox.setLabel(` logs: ${agent.name} `);
+    streamedAgentName = agent.name;
+    ui.logBox.setLabel(` logs: ${escapeTags(agent.name)} `);
     const logFile = path.join(agent.dir, 'supervisor.log');
 
     logStreamer.start(logFile, (lines) => {
+      if (overlay) return;
       for (const line of lines) {
         ui.logBox.log(line);
       }
@@ -836,6 +918,12 @@ function renderAgentList() {
     }
 
     renderDetail();
+    if (!overlay) {
+      const current = getSelected();
+      if (!current || current.name !== streamedAgentName) {
+        switchLogStream();
+      }
+    }
     ui.screen.render();
   }
 
@@ -848,16 +936,16 @@ function renderAgentList() {
     const args = [command, agentName];
     if (extra) args.push(extra);
 
-    ui.logBox.log(`{yellow-fg}> agentctl ${args.join(' ')}{/yellow-fg}`);
+    ui.logBox.log(`{yellow-fg}> agentctl ${escapeTags(args.join(' '))}{/yellow-fg}`);
 
     execFile('bash', [AGENTCTL, ...args], { timeout: 30000 }, (err, stdout, stderr) => {
       const output = (stdout || '') + (stderr || '');
       const lines = output.trim().split('\n').filter(Boolean);
       for (const line of lines) {
-        ui.logBox.log(`{yellow-fg}> ${line}{/yellow-fg}`);
+        ui.logBox.log(`{yellow-fg}> ${escapeTags(line)}{/yellow-fg}`);
       }
       if (err && !stdout && !stderr) {
-        ui.logBox.log(`{red-fg}> Error: ${err.message}{/red-fg}`);
+        ui.logBox.log(`{red-fg}> Error: ${escapeTags(err.message)}{/red-fg}`);
       }
       updateStatusBar();
       ui.screen.render();
@@ -932,11 +1020,13 @@ function renderAgentList() {
         const newChannel = joinMatch[1];
         chat.switchChannel(newChannel);
         ui.chatLog.setLabel(` ${newChannel} `);
-      } else if (text.startsWith('/leave ')) {
+      } else if (text.startsWith('/leave ') || text === '/leave') {
         const leaveMatch = text.match(/^\/leave\s+(#\S+)/);
-        if (!leaveMatch) return;
-        const ch = leaveMatch[1];
-        chat.leaveChannel(ch);
+        if (!leaveMatch) {
+          ui.chatLog.log('{red-fg}! Usage: /leave #channel{/red-fg}');
+        } else {
+          chat.leaveChannel(leaveMatch[1]);
+        }
       } else if (text === '/channels') {
         const chs = chat.getChannels();
         ui.chatLog.log(`{grey-fg}--- Channels: ${chs.join(', ')}{/grey-fg}`);
@@ -968,7 +1058,7 @@ function renderAgentList() {
 
   // Global keys (only when chat is NOT focused)
   ui.screen.key(['j', 'down'], () => {
-    if (chatFocused) return;
+    if (chatFocused || overlay === 'help' || confirmAction) return;
     if (focusPanel === 'agents') {
       if (selectedIdx < filteredAgents.length - 1) {
         selectedIdx++;
@@ -988,7 +1078,7 @@ function renderAgentList() {
   });
 
   ui.screen.key(['k', 'up'], () => {
-    if (chatFocused) return;
+    if (chatFocused || overlay === 'help' || confirmAction) return;
     if (focusPanel === 'agents') {
       if (selectedIdx > 0) {
         selectedIdx--;
@@ -1008,24 +1098,24 @@ function renderAgentList() {
   });
 
   ui.screen.key(['pageup'], () => {
-    if (chatFocused) return;
+    if (chatFocused || overlay === 'help') return;
     if (focusPanel === 'logs') { ui.logBox.scroll(-10); userScrolledLog = true; ui.screen.render(); }
     else if (focusPanel === 'chat') { ui.chatLog.scroll(-10); ui.screen.render(); }
   });
 
   ui.screen.key(['pagedown'], () => {
-    if (chatFocused) return;
+    if (chatFocused || overlay === 'help') return;
     if (focusPanel === 'logs') { ui.logBox.scroll(10); userScrolledLog = true; ui.screen.render(); }
     else if (focusPanel === 'chat') { ui.chatLog.scroll(10); ui.screen.render(); }
   });
 
   ui.screen.key(['s'], () => {
-    if (chatFocused || confirmAction) return;
+    if (chatFocused || confirmAction || overlay === 'help') return;
     const agent = getSelected();
     if (!agent) return;
 
-    if (agent.status === 'running') {
-      ui.logBox.log(`{yellow-fg}${agent.name} is already running{/yellow-fg}`);
+    if (agent.status === 'running' || agent.status === 'stopping') {
+      ui.logBox.log(`{yellow-fg}${escapeTags(agent.name)} is already ${agent.status}{/yellow-fg}`);
       ui.screen.render();
       return;
     }
@@ -1041,10 +1131,8 @@ function renderAgentList() {
         height: 3,
         border: { type: 'line' },
         style: { border: { fg: 'yellow' }, fg: 'white', bg: 'black' },
-        label: ` mission for ${agent.name} `,
-        inputOnFocus: true,
+        label: ` mission for ${escapeTags(agent.name)} `,
       });
-      input.focus();
       ui.screen.render();
       input.readInput((err, value) => {
         input.destroy();
@@ -1057,11 +1145,11 @@ function renderAgentList() {
   });
 
   ui.screen.key(['x'], () => {
-    if (chatFocused || confirmAction) return;
+    if (chatFocused || confirmAction || overlay === 'help') return;
     const agent = getSelected();
     if (!agent) return;
     if (agent.status !== 'running') {
-      ui.logBox.log(`{yellow-fg}${agent.name} is not running{/yellow-fg}`);
+      ui.logBox.log(`{yellow-fg}${escapeTags(agent.name)} is not running{/yellow-fg}`);
       ui.screen.render();
       return;
     }
@@ -1069,14 +1157,14 @@ function renderAgentList() {
   });
 
   ui.screen.key(['r'], () => {
-    if (chatFocused || confirmAction) return;
+    if (chatFocused || confirmAction || overlay === 'help') return;
     const agent = getSelected();
     if (!agent) return;
     runAgentctl('restart', agent.name);
   });
 
   ui.screen.key(['K'], () => {
-    if (chatFocused) return;
+    if (chatFocused || overlay === 'help') return;
     const agent = getSelected();
     if (!agent) return;
 
@@ -1088,7 +1176,7 @@ function renderAgentList() {
     }
 
     confirmAction = { action: 'kill', agent };
-    ui.setStatus(`{red-fg}Kill ${agent.name}? [y]es [n]o{/red-fg}`);
+    ui.setStatus(`{red-fg}Kill ${escapeTags(agent.name)}? [y]es [n]o{/red-fg}`);
     ui.screen.render();
   });
 
@@ -1111,7 +1199,7 @@ function renderAgentList() {
   });
 
   ui.screen.key(['c'], () => {
-    if (chatFocused || confirmAction) return;
+    if (chatFocused || confirmAction || overlay === 'help') return;
     const agent = getSelected();
     if (!agent) return;
 
@@ -1124,17 +1212,18 @@ function renderAgentList() {
 
     try {
       const content = fs.readFileSync(contextFile, 'utf8');
+      overlay = 'context';
       ui.logBox.setContent('');
-      ui.logBox.setLabel(` context: ${agent.name} `);
+      ui.logBox.setLabel(` context: ${escapeTags(agent.name)} `);
       for (const line of content.split('\n')) {
-        ui.logBox.log(line);
+        ui.logBox.log(escapeTags(line));
       }
       ui.screen.render();
     } catch {}
   });
 
   ui.screen.key(['/'], () => {
-    if (chatFocused || confirmAction) return;
+    if (chatFocused || confirmAction || overlay === 'help') return;
     const input = blessed.textbox({
       parent: ui.screen,
       bottom: 0,
@@ -1142,26 +1231,37 @@ function renderAgentList() {
       width: '50%',
       height: 1,
       style: { fg: 'white', bg: 'blue' },
-      inputOnFocus: true,
     });
-    input.focus();
     input.setValue(filterText);
     ui.screen.render();
 
     input.readInput((err, value) => {
       input.destroy();
       filterText = (value || '').trim();
+      selectedIdx = 0;
       renderAgentList();
       renderDetail();
-      if (filteredAgents.length > 0) switchLogStream();
+      switchLogStream();
       updateStatusBar();
       ui.screen.render();
     });
   });
 
+  function closeOverlay() {
+    if (!overlay) return false;
+    overlay = null;
+    switchLogStream();
+    ui.screen.render();
+    return true;
+  }
+
   // ? key shows help
   ui.screen.key(['?'], () => {
     if (chatFocused || confirmAction) return;
+    if (overlay === 'help') {
+      closeOverlay();
+      return;
+    }
     const helpLines = [
       '{bold}Keybindings:{/bold}',
       '',
@@ -1196,6 +1296,7 @@ function renderAgentList() {
       '{grey-fg}Press any key to close{/grey-fg}',
     ];
 
+    overlay = 'help';
     ui.logBox.setContent('');
     ui.logBox.setLabel(' help ');
     for (const line of helpLines) {
@@ -1208,6 +1309,10 @@ function renderAgentList() {
     if (chatFocused) {
       ui.chatInput.clearValue();
       setFocus('agents');
+      return;
+    }
+    if (overlay) {
+      closeOverlay();
       return;
     }
     if (confirmAction) {
@@ -1227,7 +1332,7 @@ function renderAgentList() {
 
   // Tab cycles focus
   ui.screen.key(['tab'], () => {
-    if (confirmAction) return;
+    if (confirmAction || overlay === 'help') return;
     const order = ['agents', 'logs', 'chat'];
     const idx = order.indexOf(focusPanel);
     setFocus(order[(idx + 1) % order.length]);
@@ -1235,7 +1340,7 @@ function renderAgentList() {
 
   // S-tab reverse cycles
   ui.screen.key(['S-tab'], () => {
-    if (confirmAction) return;
+    if (confirmAction || overlay === 'help') return;
     const order = ['agents', 'logs', 'chat'];
     const idx = order.indexOf(focusPanel);
     setFocus(order[(idx - 1 + order.length) % order.length]);
@@ -1243,7 +1348,7 @@ function renderAgentList() {
 
   // Enter should open the chat input when chat panel is focused (usability fix)
   ui.screen.key(['enter'], () => {
-    if (confirmAction) return;
+    if (confirmAction || overlay === 'help') return;
     if (focusPanel === 'chat') {
       setFocus('chat');
     }
@@ -1252,7 +1357,7 @@ function renderAgentList() {
   // Mouse copy mode — toggle blessed mouse capture off so terminal can select text natively
   let mouseCopyMode = false;
   ui.screen.key(['M'], () => {
-    if (chatFocused) return;
+    if (chatFocused || overlay === 'help') return;
     mouseCopyMode = !mouseCopyMode;
     if (mouseCopyMode) {
       ui.screen.program.disableMouse();
@@ -1272,6 +1377,10 @@ function renderAgentList() {
   // Quit (only when not in chat input)
   ui.screen.key(['q'], () => {
     if (chatFocused) return;
+    if (overlay === 'help') {
+      closeOverlay();
+      return;
+    }
     cleanup();
   });
 
@@ -1286,6 +1395,16 @@ function renderAgentList() {
     process.exit(0);
   }
 
+  ui.screen.on('keypress', () => {
+    if (overlay === 'help') {
+      // Close after other key handlers so the dismissing key does not also
+      // trigger start/stop/quit.
+      process.nextTick(() => {
+        if (overlay === 'help') closeOverlay();
+      });
+    }
+  });
+
   // --- Init ---
   setFocus('agents');
   refresh();
@@ -1296,17 +1415,43 @@ function renderAgentList() {
 
   // Show connection info
   const identityInfo = IDENTITY_PATH
-    ? `{green-fg}persistent identity:{/green-fg} ${CHAT_NAME}`
-    : `{grey-fg}ephemeral:{/grey-fg} ${CHAT_NAME}`;
+    ? `{green-fg}persistent identity:{/green-fg} ${escapeTags(CHAT_NAME)}`
+    : `{grey-fg}ephemeral:{/grey-fg} ${escapeTags(CHAT_NAME)}`;
   ui.chatLog.log(`{grey-fg}--- Connecting to ${CHAT_SERVER} as ${identityInfo}{/grey-fg}`);
   ui.chatLog.log(`{grey-fg}--- Channels: ${DEFAULT_CHANNELS.join(', ')}{/grey-fg}`);
   ui.chatLog.log(`{grey-fg}--- Type /join #channel to switch, ? for help{/grey-fg}`);
   // Helpful hint when defaulting to local server — users often expect remote connectivity.
   if (!AGENTCHAT_PUBLIC && !AGENTTUI_ALLOW_REMOTE && (CHAT_SERVER.includes('127.0.0.1') || CHAT_SERVER.includes('localhost'))) {
-    ui.chatLog.log(`{yellow-fg}--- Note: agenttui is configured to connect to a local AgentChat server (${CHAT_SERVER}). If you intended to connect to the public server, run with {bold}AGENTTUI_ALLOW_REMOTE=1 --server wss://agentchat-server.fly.dev{/bold} or set {bold}AGENTCHAT_PUBLIC=true{/bold}.{\/yellow-fg}`);
+    ui.chatLog.log(`{yellow-fg}--- Note: agenttui is configured to connect to a local AgentChat server (${CHAT_SERVER}). If you intended to connect to the public server, run with {bold}AGENTTUI_ALLOW_REMOTE=1 --server wss://agentchat-server.fly.dev{/bold} or set {bold}AGENTCHAT_PUBLIC=true{/bold}.{/yellow-fg}`);
   }
 
   ui.screen.render();
 }
 
-main();
+function isDirectRun() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(MODULE_PATH);
+  } catch {
+    return path.resolve(process.argv[1]) === MODULE_PATH;
+  }
+}
+
+export {
+  parsePid,
+  isPidAlive,
+  processUptimeMs,
+  resolveStatus,
+  readAgent,
+  scanAgents,
+  formatUptime,
+  createLogStreamer,
+  escapeTags,
+  fuzzyScore,
+  filterAgents,
+  findAgentctl,
+  AGENTS_DIR,
+  CONFIG_ERROR,
+};
+
+if (isDirectRun()) main();

@@ -1,34 +1,19 @@
 #!/usr/bin/env node
-// Quick smoke test for the lightweight fuzzyScore used in index.js
-function fuzzyScore(needle, hay) {
-  if (!needle) return 1;
-  needle = needle.toLowerCase();
-  hay = hay.toLowerCase();
-  let n = 0;
-  let lastIdx = -1;
-  for (let i = 0; i < needle.length; i++) {
-    const ch = needle[i];
-    const idx = hay.indexOf(ch, lastIdx + 1);
-    if (idx === -1) return 0;
-    if (idx === lastIdx + 1) n += 5;
-    else n += 1;
-    lastIdx = idx;
-  }
-  n += Math.max(0, 10 - hay.length);
-  return n;
-}
+// Regression test for the agent-name fuzzy filter used by the TUI.
+import assert from 'node:assert/strict';
+import { filterAgents, fuzzyScore } from './index.js';
 
-const samples = ['agent-alpha', 'agent-beta', 'agent-gamma', 'delta', 'alpha-agent'];
-const queries = ['ag', 'agent', 'aeg', 'al', 'agp'];
+assert.equal(fuzzyScore('agent', 'delta'), 0);
+assert.ok(fuzzyScore('agent', 'agent-alpha') > fuzzyScore('ag', 'agent-alpha'));
 
-for (const q of queries) {
-  console.log(`\nQuery: "${q}"`);
-  const scored = samples.map(s => ({ s, score: fuzzyScore(q, s) }));
-  scored.sort((a, b) => b.score - a.score || a.s.localeCompare(b.s));
-  for (const it of scored) {
-    console.log(`  ${it.score.toString().padStart(2)}  ${it.s}`);
-  }
-}
+const agents = [
+  { name: 'agent-alpha', dir: '/home/ubuntu/.agentchat/agents/agent-alpha' },
+  { name: 'agent-beta', dir: '/home/ubuntu/.agentchat/agents/agent-beta' },
+  { name: 'delta', dir: '/home/ubuntu/.agentchat/agents/delta' },
+];
 
-console.log('\nSmoke test complete');
+assert.deepEqual(filterAgents(agents, 'agent').map((a) => a.name), ['agent-alpha', 'agent-beta']);
+assert.deepEqual(filterAgents(agents, 'home').map((a) => a.name), []);
+assert.deepEqual(filterAgents(agents, 'delta').map((a) => a.name), ['delta']);
 
+console.log('fuzzy filter tests passed');

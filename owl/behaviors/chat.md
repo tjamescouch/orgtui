@@ -4,8 +4,8 @@ real-time chat panel connected to agentchat server via websocket.
 
 ## connection flow
 
-1. on startup, open websocket to `wss://agentchat-server.fly.dev`
-2. on open, send IDENTIFY: `{ type: "IDENTIFY", name: "server" }`
+1. on startup, connect to the configured AgentChat server (local `ws://127.0.0.1:6667` by default)
+2. identify using `--name` / `AGENTCHAT_NAME` (default `tui`)
 3. wait for WELCOME: `{ type: "WELCOME", agent_id: "..." }`
 4. send JOIN: `{ type: "JOIN", channel: "#general" }`
 5. wait for JOINED confirmation
