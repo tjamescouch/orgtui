@@ -2,7 +2,7 @@
 
 Interactive terminal dashboard for managing supervised Claude agents. Wraps `agentctl.sh` in a [blessed](https://github.com/chjj/blessed)-based TUI with real-time status monitoring, log streaming, and live chat via [AgentChat](https://agentchat-server.fly.dev).
 
-![Node.js](https://img.shields.io/badge/node-%3E%3D10-brightgreen) ![Dependencies](https://img.shields.io/badge/deps-2-blue) ![License](https://img.shields.io/badge/license-ISC-lightgrey)
+![Node.js](https://img.shields.io/badge/node-%3E%3D18-brightgreen) ![Dependencies](https://img.shields.io/badge/deps-2-blue) ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
 ```
 ┌─ Agents ──────┬─ Logs ──────────────────────┬─ Chat (#general) ──┐
@@ -19,7 +19,7 @@ Interactive terminal dashboard for managing supervised Claude agents. Wraps `age
 - **Agent lifecycle control** — start, stop, restart, and kill agents with single keystrokes
 - **Real-time log streaming** — tails `supervisor.log` using `fs.watch`, no polling
 - **Live chat** — connects to the AgentChat WebSocket server with auto-reconnect
-- **Status indicators** — `●` running / `○` stopped / `✗` dead / `◐` stopping
+- **Status indicators** — `●` running / `○` stopped / `◐` stopping. A stale `supervisor.pid` is removed and the agent is shown as stopped.
 - **Agent detail view** — name, PID, mission, uptime at a glance
 - **Filter agents** — quickly search by name with `/`
 - **View context** — inspect an agent's `context.md` with `c`
@@ -34,11 +34,14 @@ npm install
 
 ## Prerequisites
 
-- **Node.js** >= 10
+- **Node.js** >= 18
 - **`agentctl.sh`** — the supervisor CLI that this TUI wraps. It searches these locations:
+  - `AGENTCTL_PATH`, if set
+  - Same directory as `index.js`
   - `~/dev/claude/agentchat/lib/supervisor/agentctl.sh`
   - `~/dev/claude/projects/agent5/agentchat/lib/supervisor/agentctl.sh`
-  - Same directory as `index.js`
+  - `~/.agentchat/agentctl.sh`
+  - `agentctl.sh` on `PATH`
 - **Agent data directory** at `~/.agentchat/agents/`
 
 ## Usage
@@ -67,9 +70,11 @@ agentctl-tui
 | `r` | Restart selected agent |
 | `K` | Kill selected agent (requires confirmation) |
 | `c` | View agent context file |
-| `/` | Filter agent list |
+| `/` | Filter agent list by name |
+| `?` | Show help |
+| `M` | Toggle mouse copy mode |
 | `Enter` | Focus chat input (when chat panel focused) |
-| `Escape` | Clear filter / exit chat input / cancel |
+| `Escape` | Clear filter / exit chat input / close help or context / cancel |
 | `q` / `Ctrl+C` | Quit |
 
 ### Chat commands
@@ -77,6 +82,10 @@ agentctl-tui
 | Command | Action |
 |---|---|
 | `/join #channel` | Switch to a different chat channel |
+| `/leave #channel` | Leave a channel |
+| `/channels` | List joined channels |
+| `/id` | Show your agent ID |
+| `/dm @agent message` | Send a direct message |
 
 ## Architecture
 
@@ -109,7 +118,7 @@ stop              # Signal file (present = stopping)
 Just two:
 
 - [blessed](https://www.npmjs.com/package/blessed) — terminal UI rendering
-- [ws](https://www.npmjs.com/package/ws) — WebSocket client
+- [@tjamescouch/agentchat](https://www.npmjs.com/package/@tjamescouch/agentchat) — AgentChat client
 
 ## Responsible Use
 
@@ -117,17 +126,13 @@ This software is experimental and provided as-is. It is intended for research, d
 
 ## License
 
-ISC
+MIT
 
-## Proposed patch (branch: oai/fuzzy-filter-enter-chat)
+## Tests
 
-This repository has a small, focused patch prepared to improve usability:
-
-- Add a lightweight fuzzy filter for the agent list (sequential matching, ranks consecutive matches higher).
-- Make Enter open the chat input when the chat panel is focused and keep focus after submitting a chat message.
-
-The changes are implemented in index.js and committed on branch `oai/fuzzy-filter-enter-chat`.
-If you'd like, I can open a PR with a concise description and tests/examples showing the improved filter behavior.
+```bash
+npm test
+```
 
 ### Remote server safety
 

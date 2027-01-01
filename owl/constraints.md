@@ -4,13 +4,13 @@
 
 - node.js, single file entry point
 - blessed for TUI rendering
-- ws for websocket (agentchat protocol)
+- @tjamescouch/agentchat for the chat client
 - no build step, no transpilation
 - reads from `~/.agentchat/agents/` directly
 
 ## style
 
-- minimal dependencies (blessed, ws)
+- minimal dependencies (blessed, @tjamescouch/agentchat)
 - no classes, functional style
 - unix philosophy: do one thing well
 
@@ -23,9 +23,10 @@
 
 ## chat
 
-- connects to `wss://agentchat-server.fly.dev` via raw websocket
-- identifies as name "server" (no persistent identity/signing)
-- joins `#general` by default
+- connects to a local AgentChat server by default (`ws://127.0.0.1:6667`)
+- remote servers require `--allow-remote` or `AGENTTUI_ALLOW_REMOTE`
+- identifies as name `tui` unless `--name` / `AGENTCHAT_NAME` is set
+- joins `#general` and `#engineering` by default
 - channel switchable with `/join #channel`
 
 ## refresh

@@ -10,9 +10,9 @@ Root causes (likely):
 - Client reconnect logic can schedule multiple timers or reconnect attempts which overlap.
 
 Mitigations applied in this branch:
-1) Short-lived client-side dedupe cache (3s) keyed by message id/from/to/content to ignore quick duplicates.
+1) Replay-aware duplicate suppression keyed by from/to/content counts.
    - Implemented in index.js inside createChatClient.
-   - This reduces visible duplicate messages during immediate reconnect/echo windows.
+   - Live messages are always shown, including repeated identical text. Replayed history after join/reconnect is skipped only when that same fingerprint was already displayed.
 
 2) Clear scheduled reconnect timer on successful connect to avoid overlapping reconnect attempts.
    - Prevents duplicate connect attempts piling up when network flaps.

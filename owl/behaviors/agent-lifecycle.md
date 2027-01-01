@@ -18,10 +18,10 @@ how the TUI manages agent state transitions.
 
 status is derived (not just read from state.json):
 
-1. if `supervisor.pid` exists and process is alive → `running`
-2. if `supervisor.pid` exists but process is dead → `dead` (stale pid)
-3. if `stop` file exists → `stopping`
-4. if no pid file and state.json says stopped → `stopped`
+1. if `stop` file exists → `stopping`
+2. if `supervisor.pid` exists and process is alive → `running`
+3. if `supervisor.pid` exists but process is dead → stale pid is removed and status is `stopped`
+4. if no pid file → `stopped`
 5. if no state dir at all → not shown
 
 ## confirmation

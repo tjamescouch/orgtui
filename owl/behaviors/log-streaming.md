@@ -24,6 +24,7 @@ real-time log tailing for the selected agent.
 - log file is empty: show "waiting for output..."
 - agent has no state dir: show nothing
 - log file rotated/truncated: detect size decrease, re-read from beginning
+- incomplete trailing line: hold until a newline arrives
 - rapid agent switching: debounce watch setup by 100ms
 
 ## display

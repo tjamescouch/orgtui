@@ -42,7 +42,7 @@ right column: chat messages (top) + input box (bottom)
 
 ## capabilities
 
-- display all agents with live status indicators (●/○/✗)
+- display all agents with live status indicators (●/○/◐)
 - select agent with arrow keys or j/k
 - show agent detail: name, status, PID, mission, uptime
 - stream logs for selected agent in real-time
@@ -65,7 +65,7 @@ depends on:
 
 - selecting a new agent switches the log stream immediately
 - dead agents show last known state from state.json
-- PID validation catches zombie/stale supervisor.pid files
+- PID validation catches stale supervisor.pid files, removes them, and shows the agent as stopped
 - log panel auto-scrolls unless user has scrolled up
 - hotkeys only act on the currently selected agent
 - chat input captures all keys when focused (no hotkey conflicts)

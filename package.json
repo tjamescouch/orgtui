@@ -7,11 +7,15 @@
     "agentctl-tui": "./index.js"
   },
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test test/*.test.js && node test_fuzzy.js"
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
   "type": "module",
   "dependencies": {
     "@tjamescouch/agentchat": "^0.24.3",
